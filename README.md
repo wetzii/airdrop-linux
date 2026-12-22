@@ -28,6 +28,10 @@ airdrop send foto.jpg      # senden
 
 Am iPhone AirDrop auf **„Jeder für 10 Minuten“** stellen.
 
+- **Intel-WLAN mit Kernel 7.x kann abstürzen** (Kernel Panic,
+  [owly #123](https://github.com/t4t5/owly/issues/123)). Das Tool startet dort
+  nicht. Laut Bericht läuft es mit `linux-lts` (6.18). `AIRDROP_FORCE=1`
+  umgeht die Sperre auf eigene Gefahr.
 - Mit den meisten Karten ist das WLAN getrennt, solange AirDrop läuft. Danach
   kommt es von selbst zurück.
 - Nach 10 Minuten ohne Aktivität endet der Empfang automatisch.

@@ -5,6 +5,7 @@ Wichtig: Prozesse immer aus dem Hauptthread starten. PDEATHSIG hängt am
 startenden Thread, nicht am Prozess.
 """
 import codecs
+import glob
 import html
 import json
 import os
@@ -25,6 +26,22 @@ QUOTED = re.compile(r'"((?:[^"\\]|\\.)*)"')
 
 def installed():
     return shutil.which("owly") is not None
+
+
+def risk():
+    """Warnung, wenn der Funk hier den Kernel abstürzen lassen kann, sonst "".
+
+    iwlwifi + Kernel 7.x: https://github.com/t4t5/owly/issues/123
+    Der LTS-Kernel 6.18 ist laut Bericht nicht betroffen.
+    """
+    if os.environ.get("AIRDROP_FORCE") == "1":
+        return ""
+    release = os.uname().release
+    intel = any(os.path.basename(os.path.realpath(d)) == "iwlwifi"
+                for d in glob.glob("/sys/class/net/*/device/driver"))
+    if intel and int(release.split(".")[0]) >= 7:
+        return f"Gesperrt: Kernel {release} kann mit Intel-WLAN abstürzen. Bitte linux-lts starten."
+    return ""
 
 
 def supports_json():
@@ -74,13 +91,14 @@ def parse(line):
 class Proc:
     """Ein owly-Prozess, dessen Ausgaben zeilenweise gemeldet werden."""
 
-    def __init__(self, args, out=None, err=None, done=None, stdin=False):
+    def __init__(self, args, out=None, err=None, done=None, stdin=False, merge=False):
         self.errors = []
         # Eigene Session: Strg-C trifft nur uns, wir räumen geordnet auf.
         # pdeathsig: sterben wir hart, wird das WLAN trotzdem freigegeben.
         self.p = subprocess.Popen(["setpriv", "--pdeathsig", "TERM", "owly", *args],
                                   stdin=subprocess.PIPE if stdin else subprocess.DEVNULL,
-                                  stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                                  stdout=subprocess.PIPE,
+                                  stderr=subprocess.STDOUT if merge else subprocess.PIPE,
                                   start_new_session=True)
 
         def on_err(line):
@@ -89,7 +107,7 @@ class Proc:
             if err:
                 err(line)
         readers = [threading.Thread(target=self._read, args=a, daemon=True)
-                   for a in ((self.p.stdout, out), (self.p.stderr, on_err))]
+                   for a in ((self.p.stdout, out), (self.p.stderr, on_err)) if a[0]]
 
         def wait():
             for r in readers:
@@ -185,13 +203,26 @@ class Receiver(Proc):
         args = ["receive", *(["--json"] if use_json else []), "--dir", folder,
                 *(["--accept"] if accept_all else [])]
         out = (lambda l: self._json(parse(l))) if use_json else self._text_out
+        # Ohne Rückfrage kann „empfangen“ (stdout) die Anfrage (stderr)
+        # überholen. Ein gemeinsamer Kanal hält die Reihenfolge.
+        merge = accept_all and not use_json
+        if merge:
+            out = self._text_any
         super().__init__(args, out, None if use_json else self._text_err,
                          lambda code: emit({"event": "receiver-down",
-                                            "reason": "\n".join(self.errors[-2:])}), stdin=True)
+                                            "reason": "\n".join(self.errors[-2:])}),
+                         stdin=True, merge=merge)
 
     def _json(self, ev):
         if ev.get("event"):
             self.emit(ev)
+
+    def _text_any(self, line):
+        if line.startswith(("/", '"')) and not line.endswith(" wants to send:"):
+            self._text_out(line)
+        elif line.strip():
+            self.errors = [*self.errors[-4:], line.strip()]
+            self._text_err(line)
 
     def _text_out(self, line):
         if line.startswith("/"):

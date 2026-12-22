@@ -190,6 +190,8 @@ def main():
         raise Fail(f"owly fehlt. Installieren mit: {core.INSTALL}")
     if a.cmd == "doctor":
         return subprocess.run(["owly", "doctor"]).returncode
+    if risk := core.risk():
+        raise Fail(f"{risk}\nDetails: https://github.com/t4t5/owly/issues/123")
     if a.cmd == "send":
         return send(a.files, a.to)
     return receive(os.path.abspath(os.path.expanduser(a.dir or core.downloads())), a.minutes, a.accept_all)

@@ -219,8 +219,10 @@ class Window(Adw.ApplicationWindow):
         self.send_btn.set_margin_top(12)
         self.recent.set_margin_top(16)
 
-        self.banner = Adw.Banner(title=f"owly fehlt: {core.INSTALL}", button_label="Kopieren")
-        self.banner.connect("button-clicked", lambda *_: self.copy(core.INSTALL))
+        self.risk = core.risk()
+        self.banner = Adw.Banner(title=self.risk or f"owly fehlt: {core.INSTALL}", use_markup=False,
+                                 button_label="Details" if self.risk else "Kopieren")
+        self.banner.connect("button-clicked", self.on_banner)
         view = Adw.ToolbarView(content=Gtk.ScrolledWindow(child=Adw.Clamp(child=box, maximum_size=480)))
         view.add_top_bar(Adw.HeaderBar(show_title=False))
         view.add_top_bar(self.banner)
@@ -238,8 +240,14 @@ class Window(Adw.ApplicationWindow):
         self.refresh()
 
     # --- Anzeige ---------------------------------------------------------
+    def on_banner(self, *_):
+        if self.risk:
+            Gtk.UriLauncher.new("https://github.com/t4t5/owly/issues/123").launch(self, None, None)
+        else:
+            self.copy(core.INSTALL)
+
     def refresh(self):
-        ok = core.installed()
+        ok = core.installed() and not self.risk
         self.banner.set_revealed(not ok)
         self.switch.set_sensitive(ok)
         self.send_btn.set_sensitive(ok)
@@ -424,7 +432,7 @@ class Window(Adw.ApplicationWindow):
         files = [p for p in paths if p and os.path.isfile(p)]
         if len(files) < len(paths):
             self.toast("Ordner lassen sich nicht senden")
-        if files and core.installed():
+        if files and core.installed() and not self.risk:
             SendDialog(self, files).present(self)
 
     # --- Ende ------------------------------------------------------------

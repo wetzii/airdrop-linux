@@ -13,7 +13,8 @@ class Base(unittest.TestCase):
         self.tmp = Path(t.name); self.log = self.tmp / "log"; self.log.touch()
         self.bin = self.tmp / "bin"; self.bin.mkdir(); self.kdialog("exit 0")
         (self.bin / "notify-send").write_text("#!/bin/sh\n"); (self.bin / "notify-send").chmod(0o755)
-        env = {"PATH": f"{HERE/'fake'}:{self.bin}:{os.environ['PATH']}", "FAKE_LOG": str(self.log)}
+        env = {"PATH": f"{HERE/'fake'}:{self.bin}:{os.environ['PATH']}", "FAKE_LOG": str(self.log),
+               "AIRDROP_FORCE": "1"}
         p = mock.patch.dict(os.environ, env); p.start(); self.addCleanup(p.stop)
 
     def kdialog(self, body):
@@ -92,6 +93,19 @@ class Cli(Base):
                 while "answer" not in self.log.read_text(): time.sleep(.05)
                 subprocess.run(["kill", f"-{sig}", str(p.pid)]); p.wait(20); time.sleep(.5)
                 self.assertIn("stop radio", self.log.read_text())
+
+
+class Risk(Base):
+    def check(self, driver, release):
+        with mock.patch.dict(os.environ, AIRDROP_FORCE=""), \
+             mock.patch("glob.glob", return_value=[f"/x/{driver}"]), \
+             mock.patch("os.uname", return_value=mock.Mock(release=release)):
+            return bool(core.risk())
+
+    def test_only_intel_on_7(self):
+        self.assertTrue(self.check("iwlwifi", "7.2.14-arch1-1"))
+        self.assertFalse(self.check("iwlwifi", "6.18.60-1-lts"))
+        self.assertFalse(self.check("mt7925e", "7.2.14-arch1-1"))
 
 
 class LateAnswer(Base):
