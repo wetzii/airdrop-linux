@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=AirDrop
+Comment=Dateien mit iPhone und Mac austauschen
+Exec=airdrop gui
+Icon=io.github.wetzii.AirDrop
+Categories=Network;FileTransfer;GTK;
+StartupNotify=true

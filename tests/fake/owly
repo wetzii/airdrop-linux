@@ -1,0 +1,47 @@
+#!/usr/bin/env python3
+"""Spielt owly nach. FAKE_OLD=1: Textausgabe wie 0.5.0, sonst JSON."""
+import json, os, signal, sys, time
+a = sys.argv[1:]
+OLD, log = os.environ.get("FAKE_OLD"), open(os.environ["FAKE_LOG"], "a", buffering=1)
+if "--help" in a:
+    print("" if OLD else "--json"); sys.exit()
+if OLD and "--json" in a:
+    sys.exit(2)
+def bye(*_):
+    log.write(f"stop {a[0]}\n"); os._exit(0)
+signal.signal(signal.SIGTERM, bye)
+log.write("start " + " ".join(a) + "\n")
+def ev(**k): print(json.dumps(k), flush=True)
+def err(s, end="\n"): print(s, end=end, file=sys.stderr, flush=True)
+def forever():
+    while True: time.sleep(1)
+if a[0] == "radio":
+    if os.environ.get("FAKE_FAIL"):
+        err("owly: no usable card"); sys.exit(4)
+    if OLD: err("bringing the radio up...\nawdl0 is up: fe80::1%awdl0 (02:00:00:00:00:01). Ctrl-C takes it down.")
+    else: ev(event="ready")
+    forever()
+if a[0] == "browse":
+    if OLD: print('abc            "Annas \\"iPhone\\"" ([fe80::1%4]:8770)', flush=True)
+    else: ev(event="receiver", id="abc", name='Annas "iPhone"', address="x")
+    time.sleep(float(os.environ.get("FAKE_BROWSE", ".2")))
+if a[0] == "send":
+    err('accepted\n\r50 / 100 bytes\r100 / 100 bytes')
+    if os.environ.get("FAKE_DECLINE"): print("declined"); sys.exit(1)
+    print("delivered")
+if a[0] == "receive":
+    d = a[a.index("--dir") + 1]
+    def got(name):
+        path = os.path.join(d, name); open(path, "w").close()
+        print(path, flush=True) if OLD else ev(event="received", id=1, paths=[path])
+    if OLD: err('receiving as "pc" (x) on [fe80::1]:8771, flags 0x89\nseen by x\n"<b>Eve\\u{1b}" (Some("iPhone")) wants to send:\n  "a \\"1\\".jpg" public.jpeg 5 bytes\n  "b.jpg" public.jpeg ')
+    else: ev(event="ready"); ev(event="request", id=1, sender="<b>Eve\x1b", items=['a "1".jpg', "b.jpg"], timeout=15)
+    if "--accept" in a: yes = True
+    else:
+        if OLD: err("accept? [y/N] ", "")
+        if os.environ.get("FAKE_WITHDRAW"):
+            time.sleep(.5); err("\ntimed out") if OLD else ev(event="withdrawn", id=1); forever()
+        line = sys.stdin.readline(); log.write("answer " + line)
+        yes = line.strip() == "y" if OLD else json.loads(line)["accept"]
+    if yes: got("a.jpg")
+    forever()
