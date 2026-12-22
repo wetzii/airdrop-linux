@@ -1,23 +1,27 @@
 """airdrop - echtes AirDrop zwischen iPhone/Mac und Linux (via owly).
 
-  airdrop                    empfangen, fragt bei jeder Übertragung nach
-  airdrop gui                grafische Oberfläche
+  airdrop                    im Terminal empfangen, fragt jedes Mal nach
+  airdrop gui [DATEI...]     grafische Oberfläche, mit Dateien gleich senden
   airdrop send DATEI...      an ein Gerät in der Nähe senden
+  airdrop on|off|toggle      Empfang im Hintergrund, z. B. für Tastenkürzel
+  airdrop status             was gerade läuft
   airdrop doctor             WLAN-Karte und Umgebung prüfen
+  airdrop tune               WLAN beim Teilen behalten (experimentell)
 
 Mit den meisten Karten ist das WLAN getrennt, solange AirDrop läuft.
 """
 import argparse
-import html
+import asyncio
+import json
+import math
 import os
-import queue
+import select
 import signal
 import subprocess
 import sys
-import threading
 import time
 
-from . import core
+from . import core, service
 
 
 class Fail(Exception):
@@ -29,141 +33,190 @@ def say(msg):
     print("".join(c if c.isprintable() or c == "\n" else "?" for c in msg), flush=True)
 
 
-def tell(title, body=""):
-    say(f"{title}: {body}" if body else title)
-    core.notify(title, body)
+def human(n):
+    for unit in ("B", "KB", "MB"):
+        if n < 1000:
+            break
+        n /= 1000
+    else:
+        unit = "GB"
+    return f"{n:.0f} {unit}" if unit in ("B", "KB") else f"{n:.1f} {unit}".replace(".", ",")
 
 
-class Session:
-    """Funk an, Ereignisse in einer Schlange, am Ende alles wieder aus."""
+class Link:
+    """Verbindung zum Dienst. `state` ist immer der letzte Stand."""
 
-    def __enter__(self):
-        self.q, self.procs = queue.Queue(), []
-        self.json = core.supports_json()
-        say("Starte AirDrop-Funk, das WLAN wird solange getrennt ...")
-        self.radio = core.Radio(self.q.put, self.json)
+    def __init__(self, start=True):
+        self.sock, self.buf, self.state, self.seq = service.connect(start), b"", {}, 0
+        while not self.state:
+            self.next(10)
+        self.notes = (self.state["note"] or {"n": 0})["n"]
+        self.seen = max((r["n"] for r in self.state["recent"]), default=0)
+
+    def next(self, timeout=None, stdin=False):
+        """Nächste Meldung, None bei Zeitablauf, "stdin" bei einer Eingabe."""
+        while b"\n" not in self.buf:
+            ready = select.select([self.sock, *([sys.stdin] if stdin else [])], [], [], timeout)[0]
+            if not ready:
+                return None
+            if self.sock not in ready:
+                return "stdin"
+            data = self.sock.recv(1 << 16)
+            if not data:
+                raise Fail("Der AirDrop-Dienst wurde beendet.")
+            self.buf += data
+        line, self.buf = self.buf.split(b"\n", 1)
+        msg = core.parse(line)
+        self.state = msg.get("state", self.state)
+        return msg
+
+    def ask(self, cmd, **args):
+        self.seq += 1
+        self.sock.sendall((json.dumps({"cmd": cmd, "seq": self.seq} | args) + "\n").encode())
+        while (msg := self.next(15)) is not None:
+            if msg.get("reply") == self.seq:
+                if msg["error"]:
+                    raise Fail(msg["error"])
+                return
+        raise Fail("Der AirDrop-Dienst antwortet nicht.")
+
+    def news(self):
+        """Gibt aus, was neu ist. True, wenn es ein Fehler war."""
+        for r in sorted(self.state["recent"], key=lambda r: r["n"]):
+            if r["n"] > self.seen:
+                self.seen = r["n"]
+                say(f"{'Empfangen' if r['kind'] == 'file' else 'Link empfangen'}: {r['value']}")
+        note = self.state["note"]
+        if note and note["n"] > self.notes:
+            self.notes = note["n"]
+            say(note["text"])
+            return note["error"]
+        return False
+
+    def finish(self, cmd, **args):
+        """Räumt auf und wartet, bis das WLAN zurück ist."""
         try:
-            while self.next()["event"] != "radio-ready":
-                pass
-        except BaseException:
-            self.__exit__()
-            raise
-        return self
-
-    def add(self, proc):
-        self.procs.append(proc)
-        return proc
-
-    def next(self, timeout=None):
-        ev = self.q.get(timeout=timeout)
-        if ev["event"] == "radio-down":
-            raise Fail(f"AirDrop-Funk ist aus. {ev['reason']}\nMehr dazu: airdrop doctor")
-        return ev
-
-    def __exit__(self, *_):
-        for p in (*self.procs, self.radio):
-            p.wait()
-        say("AirDrop beendet, das WLAN verbindet sich wieder.")
+            self.ask(cmd, **args)
+            end = time.monotonic() + 25
+            while self.state["radio"] != "off" and not self.state["receive"]["on"] and time.monotonic() < end:
+                self.next(1)
+            if self.state["radio"] == "off" and not self.state["keeps_wifi"]:
+                say("AirDrop beendet, das WLAN verbindet sich wieder.")
+        except (Fail, OSError):
+            pass
 
 
-def ask(ev, answer, dialogs):
-    items = [str(i) for i in ev.get("items", [])]
-    names = "<br>".join(html.escape(i) for i in items[:8])
-    if len(items) > 8:
-        names += f"<br>... und {len(items) - 8} weitere"
-    text = f"<qt><b>{html.escape(str(ev.get('sender', '?')))}</b> möchte senden:<br>{names}</qt>"
-    try:
-        dlg = subprocess.Popen(["kdialog", "--title", "AirDrop", "--yes-label", "Annehmen",
-                                "--no-label", "Ablehnen", "--yesno", text],
-                               stderr=subprocess.DEVNULL)
-    except OSError:
-        tell("Abgelehnt", "kdialog fehlt, nutze: airdrop gui")
-        answer(ev["id"], False)
-        return
-    dialogs[ev["id"]] = dlg
-
-    def wait():
-        code = dlg.wait()
-        if dialogs.pop(ev["id"], None):  # sonst schon zurückgezogen
-            answer(ev["id"], code == 0)
-    threading.Thread(target=wait, daemon=True).start()
+def announce(state):
+    if state["radio"] == "off":
+        say("Starte AirDrop-Funk ..." if state["keeps_wifi"] else
+            "Starte AirDrop-Funk, das WLAN wird solange getrennt ...")
 
 
 def receive(folder, minutes, accept_all):
-    os.makedirs(folder, exist_ok=True)
-    dialogs, pending = {}, set()
-    with Session() as s:
-        rec = s.add(core.Receiver(folder, s.q.put, s.json, accept_all))
-        last = time.monotonic()
-        try:
-            while True:
-                try:
-                    ev = s.next(0.5)
-                except queue.Empty:
-                    if minutes and not pending and time.monotonic() - last > minutes * 60:
-                        return tell("AirDrop beendet", "Längere Zeit nichts empfangen")
-                    continue
-                last, kind, tid = time.monotonic(), ev["event"], ev.get("id")
-                if kind == "ready":
-                    tell("Bereit zum Empfangen", "iPhone: AirDrop auf „Jeder für 10 Minuten“ stellen")
-                elif kind == "request":
-                    say(f"Anfrage von {ev.get('sender')}: {', '.join(map(str, ev.get('items', [])))}")
-                    pending.add(tid)
-                    if not accept_all:
-                        def answer(i, ok):
-                            rec.answer(i, ok)
-                            if not ok:
-                                pending.discard(i)
-                        ask(ev, answer, dialogs)
-                elif kind == "receiver-down":
-                    raise Fail(f"Der Empfänger wurde beendet. {ev['reason']}")
-                elif kind in ("received", "urls", "failed", "withdrawn"):
-                    pending.discard(tid)
-                    if dlg := dialogs.pop(tid, None):
-                        dlg.terminate()
-                    if kind == "received":
-                        tell("Empfangen", "\n".join(map(str, ev.get("paths", []))))
-                    elif kind == "urls":
-                        tell("Link empfangen", "\n".join(map(str, ev.get("urls", []))))
-                    elif kind == "failed":
-                        tell("Übertragung fehlgeschlagen", str(ev.get("reason", "")))
-                    else:
-                        say("Anfrage zurückgezogen oder abgelaufen.")
-        finally:
-            for dlg in list(dialogs.values()):
-                dlg.terminate()
-            dialogs.clear()
+    link, shown, asks = Link(), None, sys.stdin.isatty()
+    announce(link.state)
+    try:
+        link.ask("hello", asks=asks)  # sonst öffnet der Dienst zum Fragen die App
+        link.ask("receive", on=True, hold=True, minutes=minutes, accept_all=accept_all,
+                 folder=os.path.abspath(os.path.expanduser(folder)) if folder else None)
+        ready, failed = False, False
+        while True:
+            state = link.state
+            failed = link.news() or failed
+            if not state["receive"]["on"]:
+                if failed:
+                    raise Fail("AirDrop ist aus. Mehr dazu: airdrop doctor")
+                return
+            if state["receive"]["ready"] and not ready:
+                ready = True
+                say("Bereit zum Empfangen. iPhone: AirDrop auf „Jeder für 10 Minuten“ stellen")
+            ask = state["requests"][0] if state["requests"] else None
+            if ask and ask["id"] != shown:
+                shown = ask["id"]
+                say(f"Anfrage von {ask['sender']}: {', '.join(ask['items'])}"
+                    + (f" ({human(ask['size'])})" if ask["size"] else "")
+                    + (" - ACHTUNG: dafür ist nicht genug Platz frei" if ask["full"] else ""))
+                if asks:
+                    print("Annehmen? [j/N] ", end="", flush=True)
+            if link.next(stdin=bool(ask) and asks) == "stdin":
+                answer(link, shown, sys.stdin.readline().strip().lower() in ("j", "ja", "y", "yes"))
+    finally:
+        link.finish("receive", on=False, force=True)
+
+
+def answer(link, tid, ok):
+    try:
+        link.ask("answer", id=tid, ok=ok)
+    except Fail as e:
+        say(str(e))
 
 
 def send(files, to):
     files = [os.path.abspath(f) for f in files]
-    for f in files:
-        if not os.path.isfile(f):
-            raise Fail(f"Keine Datei: {f}")
-    with Session() as s:
+    link, shown = Link(), 0
+    announce(link.state)
+    try:
+        link.ask("send", files=files, to=to)
         if not to:
-            say("Suche Geräte (15 s). iPhone entsperrt lassen, AirDrop auf „Jeder“ ...")
-            found = {}
-            s.add(core.Browser(s.q.put, s.json, 15))
-            while (ev := s.next())["event"] != "browse-done":
-                if ev["event"] == "device" and ev["id"] not in found:
-                    found[ev["id"]] = ev["name"]
-                    say(f"  {len(found)}) {ev['name']}")
-            if not found:
-                raise Fail("Kein Gerät gefunden.")
-            choice = input("An welche Nummer senden? ").strip()
-            if not choice.isdigit() or not 1 <= int(choice) <= len(found):
+            say("Suche Geräte. iPhone entsperrt lassen, AirDrop auf „Jeder“ ...")
+        phase = ""
+        while True:
+            out = link.state["send"]
+            if out is None:
                 raise Fail("Abgebrochen.")
-            to = list(found)[int(choice) - 1]
-        s.add(core.Sender(files, to, s.q.put))
-        say("Warte auf das Gerät ...")
-        while (ev := s.next())["event"] != "sent":
-            if ev["event"] == "progress":
-                print(f"\r{ev['value']:4.0%}", end="", flush=True)
-        print()
-        if not ev["ok"]:
-            raise Fail(f"Senden fehlgeschlagen. {ev['reason']}")
-        tell("Gesendet", f"{len(files)} Datei(en)")
+            for d in out["devices"][shown:]:
+                shown += 1
+                say(f"  {shown}) {d['name']}")
+                if shown == 1:
+                    say("An welche Nummer senden? (Die Suche läuft weiter.)")
+            if out["phase"] == "waiting" and phase != "waiting":
+                say("Warte auf das Gerät ...")
+            if out["phase"] == "sending" and out["total"]:
+                print(f"\r{min(1, out['bytes'] / out['total']):4.0%}  {human(out['rate'])}/s   ", end="", flush=True)
+            if out["phase"] in ("done", "failed"):
+                print()
+                if out["phase"] == "failed":
+                    raise Fail(f"Senden fehlgeschlagen. {out['reason']}")
+                return say(f"Gesendet: {len(files)} Datei(en) an {out['target']}")
+            phase = out["phase"]
+            if link.next(stdin=phase == "searching" and shown > 0) == "stdin":
+                choice = sys.stdin.readline().strip()
+                if not choice.isdigit() or not 1 <= int(choice) <= shown:
+                    raise Fail("Abgebrochen.")
+                link.ask("pick", device=out["devices"][int(choice) - 1]["id"])
+    finally:
+        link.finish("cancel")
+
+
+def switch(how):
+    link = Link()
+    on = not link.state["receive"]["on"] if how == "toggle" else how == "on"
+    link.ask("receive", on=on)
+    say("AirDrop ist an." if on else "AirDrop ist aus.")
+
+
+def status(as_json):
+    try:
+        state = Link(start=False).state
+    except OSError:
+        state = None
+    if as_json:
+        return print(json.dumps(state))
+    if not state or not (state["receive"]["on"] or state["send"]):
+        return say("AirDrop ist aus.")
+    if state["receive"]["on"]:
+        say("Empfang: bereit" if state["receive"]["ready"] else "Empfang: startet")
+    for t in state["running"]:
+        say(f"Empfängt von {t['sender']}: {human(t['bytes'])} ({human(t['rate'])}/s)")
+    if state["send"]:
+        say(f"Senden: {state['send']['phase']} {state['send']['target']}")
+
+
+def duration(text):
+    value = float(text)
+    if not (math.isfinite(value) and value >= 0):
+        raise ValueError
+    return value
 
 
 def main():
@@ -172,29 +225,51 @@ def main():
         argv = ["receive", *argv]
     p = argparse.ArgumentParser(prog="airdrop", description=__doc__,
                                 formatter_class=argparse.RawDescriptionHelpFormatter)
-    sub = p.add_subparsers(dest="cmd", required=True)
+    sub = p.add_subparsers(dest="cmd", required=True, metavar="BEFEHL")
     r = sub.add_parser("receive", help="empfangen (Standard)")
     r.add_argument("--dir", help="Zielordner (Standard: Downloads)")
-    r.add_argument("--minutes", type=float, default=10, help="Ende nach Leerlauf, 0 = nie (Standard: 10)")
+    r.add_argument("--minutes", type=duration, default=service.IDLE / 60, metavar="N",
+                   help="Ende nach Leerlauf, 0 = nie (Standard: 10)")
     r.add_argument("--accept-all", action="store_true", help="ohne Nachfrage annehmen, von JEDEM in der Nähe")
     s = sub.add_parser("send", help="Dateien senden")
     s.add_argument("--to", help="Gerätename statt Auswahl")
     s.add_argument("files", nargs="+")
-    sub.add_parser("gui", help="grafische Oberfläche")
+    g = sub.add_parser("gui", help="grafische Oberfläche")
+    g.add_argument("--send", action="store_true", help="gleich nach Dateien zum Senden fragen")
+    g.add_argument("files", nargs="*")
+    for name, text in (("on", "Empfang einschalten"), ("off", "Empfang ausschalten"), ("toggle", "umschalten")):
+        sub.add_parser(name, help=text)
+    st = sub.add_parser("status", help="was gerade läuft")
+    st.add_argument("--json", action="store_true", help="ganzer Zustand als JSON")
     sub.add_parser("doctor", help="Karte prüfen")
+    t = sub.add_parser("tune", help="WLAN beim Teilen behalten (experimentell)")
+    t.add_argument("how", nargs="?", default="status", choices=("status", "an", "schnell", "aus"))
+    sub.add_parser("service")
     a = p.parse_args(argv)
+    if a.cmd == "service":
+        return asyncio.run(service.main())
     if a.cmd == "gui":
         from .gui import run
-        return run()
+        return run(a.files, a.send)
+    if a.cmd in ("on", "off", "toggle"):
+        return switch(a.cmd)
+    if a.cmd == "status":
+        return status(a.json)
     if not core.installed():
         raise Fail(f"owly fehlt. Installieren mit: {core.INSTALL}")
     if a.cmd == "doctor":
         return subprocess.run(["owly", "doctor"]).returncode
-    if risk := core.risk():
-        raise Fail(f"{risk}\nDetails: https://github.com/t4t5/owly/issues/123")
+    if a.cmd == "tune":
+        from .tune import tune
+        try:
+            return say(tune(a.how))
+        except ValueError as e:
+            raise Fail(str(e)) from None
+    if core.risk():
+        raise Fail(f"{core.risk()}\nDetails: https://github.com/t4t5/owly/issues/123")
     if a.cmd == "send":
         return send(a.files, a.to)
-    return receive(os.path.abspath(os.path.expanduser(a.dir or core.downloads())), a.minutes, a.accept_all)
+    return receive(a.dir, a.minutes, a.accept_all)
 
 
 def interrupted(*_):
@@ -205,12 +280,13 @@ def interrupted(*_):
 
 
 def entry():
-    for sig in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
-        signal.signal(sig, interrupted)
+    if sys.argv[1:2] != ["service"]:  # der Dienst hat eigene
+        for sig in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
+            signal.signal(sig, interrupted)
     try:
         sys.exit(main())
     except Fail as e:
-        tell("AirDrop-Fehler", str(e))
+        say(str(e))
         sys.exit(1)
     except (KeyboardInterrupt, EOFError):
         sys.exit(130)

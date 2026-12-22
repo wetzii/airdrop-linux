@@ -1,422 +1,472 @@
-"""GTK4/libadwaita-Oberfläche."""
+"""Das Fenster. Zeigt nur den Zustand des Dienstes und schickt ihm Befehle."""
+import json
 import os
 import signal
+import socket
+import threading
 import time
+from pathlib import Path
 
 import gi
 gi.require_version("Gtk", "4.0")
 gi.require_version("Adw", "1")
-from gi.repository import Adw, Gdk, Gio, GLib, Gtk
+from gi.repository import Adw, Gdk, Gio, GLib, Gtk, Pango
 
-from . import core
+from . import core, service
+from .cli import human
+from .glass import BLUE, Avatar, Backdrop, Glass, Radar, dark
 
 APP_ID = "io.github.wetzii.AirDrop"
-IDLE_SECONDS = 600
-CSS = """
-.orb { border-radius: 999px; padding: 34px; background: alpha(currentColor, .07);
-       color: alpha(currentColor, .55); transition: all 300ms; }
-.orb.on { background: #0a84ff; color: white; animation: pulse 2s ease-out infinite; }
-@keyframes pulse { from { box-shadow: 0 0 0 0 alpha(#0a84ff, .45); }
-                   to { box-shadow: 0 0 0 34px alpha(#0a84ff, 0); } }
-.dropping { background: alpha(#0a84ff, .12); }
-"""
+HINT = "iPhone entsperren und AirDrop auf\n„Jeder für 10 Minuten“ stellen"
+SENDING = ("waiting", "sending")
 
 
-def ui(fn):
-    """fn aus einem Hintergrund-Thread heraus im GTK-Thread ausführen."""
-    def call(*args):
-        def once():
-            fn(*args)
-            return GLib.SOURCE_REMOVE
-        GLib.idle_add(once)
-    return call
+class Client:
+    """Verbindung zum Dienst in einem Thread, damit das Fenster nie wartet."""
 
+    def __init__(self, on_message):
+        self.on_message, self.sock, self.queue, self.closed = on_message, None, [], False
+        self.lock = threading.Lock()
+        threading.Thread(target=self._loop, daemon=True).start()
 
-class RadioHub:
-    """Ein Funk für Senden und Empfangen: an, solange ihn jemand braucht."""
+    def _loop(self):
+        while not self.closed:
+            try:
+                sock = service.connect()
+            except OSError as e:
+                GLib.idle_add(self._give, {"error": f"Der AirDrop-Dienst startet nicht: {e}"})
+                time.sleep(2)
+                continue
+            with self.lock:
+                self.sock, queue, self.queue = sock, [b'{"cmd": "hello", "app": true}\n', *self.queue], []
+            for line in queue:
+                self._write(sock, line)
+            try:
+                for line in sock.makefile("rb"):
+                    GLib.idle_add(self._give, core.parse(line))
+            except OSError:
+                pass
+            with self.lock:
+                self.sock = None
+            time.sleep(.5)
 
-    def __init__(self, changed):
-        self.changed, self.state, self.radio = changed, "off", None
-        self.users, self.waiting = {}, {}
-        self.json = False
+    def _give(self, msg):
+        if not self.closed:
+            self.on_message(msg)
+        return GLib.SOURCE_REMOVE
 
-    def acquire(self, user, ok, fail):
-        self.waiting[user] = (ok, fail)
-        self._pump()
+    @staticmethod
+    def _write(sock, line):
+        try:
+            sock.sendall(line)
+        except OSError:
+            pass
 
-    def release(self, user):
-        self.users.pop(user, None)
-        self.waiting.pop(user, None)
-        if not self.users and not self.waiting and self.state in ("starting", "on"):
-            self._set("stopping")
-            self.radio.stop()
+    def send(self, cmd, **args):
+        line = (json.dumps({"cmd": cmd, "seq": 0} | args) + "\n").encode()
+        with self.lock:
+            if self.sock is None:
+                return self.queue.append(line)
+        self._write(self.sock, line)
 
-    def _set(self, state):
-        self.state = state
-        self.changed()
-
-    def _pump(self):
-        if self.state == "off" and self.waiting:
-            self.json = core.supports_json()
-            self.radio = core.Radio(ui(self._event), self.json)
-            self._set("starting")
-        elif self.state == "on":
-            ready, self.waiting = self.waiting, {}
-            self.users.update({u: fail for u, (_, fail) in ready.items()})
-            for ok, _ in ready.values():
-                ok()
-
-    def _event(self, ev):
-        if ev["event"] == "radio-ready":
-            if self.state == "starting":
-                self._set("on")
-                self._pump()
-            return
-        planned = self.state == "stopping"
-        failed = [] if planned else [*self.users.values(), *(f for _, f in self.waiting.values())]
-        self.users = {}
-        if not planned:
-            self.waiting = {}
-        self._set("off")
-        for fail in failed:
-            fail(ev["reason"] or "Der AirDrop-Funk ist ausgefallen.")
-        self._pump()
-
-
-class SendDialog(Adw.Dialog):
-    def __init__(self, win, files):
-        super().__init__(title="Senden", content_width=380, content_height=420)
-        self.win, self.files, self.proc, self.closed = win, files, None, False
-        self.found = set()
-        self.status = Adw.StatusPage(icon_name="network-wireless-symbolic", title="Suche Geräte",
-                                     description="iPhone entsperren und AirDrop auf\n„Jeder für 10 Minuten“ stellen")
-        self.status.add_css_class("compact")
-        self.bar = Gtk.ProgressBar(visible=False, margin_start=24, margin_end=24)
-        self.list = Gtk.ListBox(selection_mode=Gtk.SelectionMode.NONE, visible=False,
-                                margin_start=18, margin_end=18)
-        self.list.add_css_class("boxed-list")
-        self.again = Gtk.Button(label="Erneut suchen", halign=Gtk.Align.CENTER, visible=False)
-        self.again.add_css_class("pill")
-        self.again.connect("clicked", lambda *_: self.browse())
-        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=12, margin_bottom=24)
-        for w in (self.status, self.bar, self.list, self.again):
-            box.append(w)
-        view = Adw.ToolbarView(content=Gtk.ScrolledWindow(child=box, vexpand=True))
-        view.add_top_bar(Adw.HeaderBar())
-        self.set_child(view)
-        self.connect("closed", self.on_closed)
-        win.hub.acquire("send", self.browse, self.fail)
-
-    def show(self, title, text="", icon="network-wireless-symbolic"):
-        self.status.set_title(title)
-        self.status.set_description(GLib.markup_escape_text(text))
-        self.status.set_icon_name(icon)
-
-    def browse(self):
-        self.found.clear()
-        self.list.remove_all()
-        self.list.set_visible(False)
-        self.again.set_visible(False)
-        self.show("Suche Geräte", "iPhone entsperren und AirDrop auf\n„Jeder für 10 Minuten“ stellen")
-        self.run(lambda emit: core.Browser(emit, self.win.hub.json))
-
-    def run(self, make):
-        """Startet einen Prozess; Ereignisse abgelöster Prozesse verfallen."""
-        if self.proc:
-            self.proc.stop()
-        token = self.token = object()
-        self.proc = make(ui(lambda ev: self.event(ev) if token is self.token and not self.closed else None))
-
-    def event(self, ev):
-        kind = ev["event"]
-        if kind == "device" and ev["id"] not in self.found:
-            self.found.add(ev["id"])
-            row = Adw.ActionRow(use_markup=False, title=ev["name"], activatable=True)
-            row.add_prefix(Gtk.Image(icon_name="phone-symbolic"))
-            row.add_suffix(Gtk.Image(icon_name="go-next-symbolic"))
-            row.connect("activated", lambda _, i=ev["id"], n=ev["name"]: self.send(i, n))
-            self.list.append(row)
-            self.list.set_visible(True)
-            self.show("Gerät auswählen", f"{len(self.files)} Datei(en) bereit")
-        elif kind == "browse-done":
-            self.again.set_visible(True)
-            if not self.found:
-                self.show("Kein Gerät gefunden", "Ist das iPhone entsperrt und AirDrop auf „Jeder“?")
-        elif kind == "accepted":
-            self.show("Wird gesendet", self.target)
-        elif kind == "progress":
-            self.bar.set_fraction(ev["value"])
-        elif kind == "sent":
-            if ev["ok"]:
-                self.bar.set_visible(False)
-                self.show("Gesendet", self.target, "object-select-symbolic")
-                self.win.hub.release("send")
-            else:
-                self.fail(ev["reason"])
-
-    def send(self, device, name):
-        self.target = name
-        self.list.set_visible(False)
-        self.again.set_visible(False)
-        self.bar.set_fraction(0)
-        self.bar.set_visible(True)
-        self.show("Warte auf Bestätigung", name)
-        self.run(lambda emit: core.Sender(self.files, device, emit))
-
-    def fail(self, reason):
-        if self.closed:
-            return
-        self.bar.set_visible(False)
-        self.list.set_visible(False)
-        self.again.set_visible(self.win.hub.state == "on")
-        self.show("Hat nicht geklappt", reason, "dialog-warning-symbolic")
-
-    def on_closed(self, *_):
+    def close(self):
         self.closed = True
-        if self.proc:
-            self.proc.stop()
-        self.win.hub.release("send")
+        with self.lock:
+            if self.sock:
+                self.sock.shutdown(socket.SHUT_RDWR)
+
+
+def label(text="", *classes, **kw):
+    w = Gtk.Label(label=text, **kw)
+    for c in classes:
+        w.add_css_class(c)
+    return w
+
+
+def box(*children, vertical=True, spacing=0, **kw):
+    w = Gtk.Box(orientation=Gtk.Orientation.VERTICAL if vertical else Gtk.Orientation.HORIZONTAL, spacing=spacing, **kw)
+    for c in children:
+        w.append(c)
+    return w
+
+
+def line():
+    w = Gtk.Box()
+    w.add_css_class("line")
+    return w
+
+
+def button(text, clicked, *classes, icon=None, tip=None, **kw):
+    w = Gtk.Button(**({"icon_name": icon} if icon else {"label": text}), tooltip_text=tip, **kw)
+    for c in classes:
+        w.add_css_class(c)
+    w.connect("clicked", lambda *_: clicked())
+    if icon:
+        w.update_property([Gtk.AccessibleProperty.LABEL], [tip or text])
+    return w
+
+
+def texts(name, value):
+    return box(label(name, "name", xalign=0, ellipsize=Pango.EllipsizeMode.MIDDLE),
+               label(value, "value", xalign=0, ellipsize=Pango.EllipsizeMode.MIDDLE), hexpand=True,
+               valign=Gtk.Align.CENTER)
+
+
+def left_over(done, total, rate):
+    """„4,1 MB von 12 MB · 900 KB/s · noch 9 s“, soweit bekannt."""
+    parts = [f"{human(done)} von {human(total)}" if total else human(done)]
+    if rate:
+        parts.append(f"{human(rate)}/s")
+        if total > done:
+            s = int((total - done) / rate) + 1
+            parts.append(f"noch {s} s" if s < 60 else f"noch {s // 60}:{s % 60:02d} min")
+    return " · ".join(parts)
 
 
 class Window(Adw.ApplicationWindow):
     def __init__(self, app):
-        super().__init__(application=app, title="AirDrop", default_width=420, default_height=680)
-        self.hub = RadioHub(self.refresh)
-        self.receiver, self.requests, self.quitting = None, {}, False
-        self.folder, self.last = core.downloads(), 0.0
+        super().__init__(application=app, title="AirDrop", default_width=420, default_height=740,
+                         width_request=360, height_request=480)
+        self.add_css_class("airdrop")
+        self.state, self.note, self.asked, self.shown, self.done = None, None, None, None, None
+        self.quiet, self.beat = False, 0
 
-        self.icon = Gtk.Image(icon_name="network-wireless-symbolic", pixel_size=72)
-        self.orb = Gtk.Box(halign=Gtk.Align.CENTER, margin_top=36, margin_bottom=20)
-        self.orb.add_css_class("orb")
-        self.orb.append(self.icon)
-        self.title = Gtk.Label()
-        self.title.add_css_class("title-1")
-        self.sub = Gtk.Label(wrap=True, justify=Gtk.Justification.CENTER)
-        self.sub.add_css_class("dim-label")
+        # Hyprland zeichnet das Fenster dahinter weich, sonst wäre Durchsicht nur unleserlich.
+        self.backdrop = Backdrop("HYPRLAND_INSTANCE_SIGNATURE" in os.environ)
+        self.radar = Radar()
+        self.radar.moved = self.glow
+        self.headline = label("AirDrop", "headline", wrap=True, justify=Gtk.Justification.CENTER)
+        self.detail = label("", "detail", "numeric", wrap=True, justify=Gtk.Justification.CENTER, margin_top=5)
 
-        self.switch = Adw.SwitchRow(title="Empfangen", subtitle="Trennt das WLAN, solange es an ist")
+        self.switch = Gtk.Switch(valign=Gtk.Align.CENTER)
         self.switch.connect("notify::active", self.on_switch)
-        self.dir_row = Adw.ActionRow(use_markup=False, title="Zielordner", subtitle=self.folder, activatable=True)
-        self.dir_row.add_suffix(Gtk.Image(icon_name="folder-open-symbolic"))
-        self.dir_row.connect("activated", self.pick_folder)
-        settings = Adw.PreferencesGroup()
-        settings.add(self.switch)
-        settings.add(self.dir_row)
+        self.wifi = texts("Empfangen", "")
+        self.where = texts("Zielordner", "")
+        folder = button("", self.pick_folder, "row")
+        folder.set_child(box(self.where, Gtk.Image(icon_name="go-next-symbolic", opacity=.5), vertical=False, spacing=12))
+        folder.update_property([Gtk.AccessibleProperty.LABEL], ["Zielordner ändern"])
+        self.folder = folder
+        row = box(self.wifi, self.switch, vertical=False, spacing=12)
+        row.add_css_class("row")
+        self.settings = Glass(box(row, line(), folder), margin_top=18)
 
-        self.send_btn = Gtk.Button(label="Dateien senden …", halign=Gtk.Align.CENTER,
-                                   tooltip_text="Oder Dateien ins Fenster ziehen")
-        for c in ("pill", "suggested-action"):
-            self.send_btn.add_css_class(c)
-        self.send_btn.connect("clicked", self.pick_files)
+        self.main = Glass(button("Dateien senden …", self.on_main, "pill", "main",
+                                 tip="Oder Dateien ins Fenster ziehen"), radius=21, tint=BLUE)
+        self.other = Glass(button("Schließen", lambda: self.client.send("cancel"), "pill"), radius=21, visible=False)
+        buttons = box(self.other, self.main, vertical=False, spacing=10, halign=Gtk.Align.CENTER, margin_top=16)
 
-        self.recent = Adw.PreferencesGroup(title="Zuletzt empfangen", visible=False)
+        self.problem = label("", wrap=True, xalign=0, hexpand=True)
+        self.problem.add_css_class("notice")
+        self.fix = button("", self.on_fix, "pill")
+        self.notice = Glass(box(self.problem, self.fix), radius=20, visible=False, margin_top=14)
 
-        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8, margin_start=18,
-                      margin_end=18, margin_bottom=24)
-        for w in (self.orb, self.title, self.sub, settings, self.send_btn, self.recent):
-            box.append(w)
-        settings.set_margin_top(20)
-        self.send_btn.set_margin_top(12)
-        self.recent.set_margin_top(16)
+        self.recent = box()
+        self.recent_box = box(
+            box(label("Zuletzt empfangen", "section", xalign=0, hexpand=True),
+                button("", lambda: self.client.send("clear"), "small", icon="edit-clear-all-symbolic", tip="Liste leeren"),
+                vertical=False, margin_start=14, margin_end=6),
+            Glass(self.recent), margin_top=16, spacing=7, visible=False)
 
-        self.risk = core.risk()
-        self.banner = Adw.Banner(title=self.risk or f"owly fehlt: {core.INSTALL}", use_markup=False,
-                                 button_label="Details" if self.risk else "Kopieren")
-        self.banner.connect("button-clicked", self.on_banner)
-        view = Adw.ToolbarView(content=Gtk.ScrolledWindow(child=Adw.Clamp(child=box, maximum_size=480)))
-        view.add_top_bar(Adw.HeaderBar(show_title=False))
-        view.add_top_bar(self.banner)
-        self.toasts = Adw.ToastOverlay(child=view)
+        body = box(self.radar, self.headline, self.detail, self.notice, self.settings, buttons, self.recent_box,
+                   margin_start=20, margin_end=20, margin_top=36, margin_bottom=24)
+        scroll = Gtk.ScrolledWindow(child=Adw.Clamp(child=body, maximum_size=440), vexpand=True,
+                                    hscrollbar_policy=Gtk.PolicyType.NEVER)
+        content = Gtk.Overlay(child=scroll)  # die Wellen laufen unter der Titelleiste durch
+        content.add_overlay(self.title_bar())
+
+        self.sheet = self.request_sheet()
+        overlay = Gtk.Overlay(child=self.backdrop)
+        for w in (content, self.sheet):
+            overlay.add_overlay(w)
+        self.toasts = Adw.ToastOverlay(child=overlay)
         self.set_content(self.toasts)
 
         drop = Gtk.DropTarget.new(Gdk.FileList, Gdk.DragAction.COPY)
-        drop.connect("enter", lambda *_: (view.add_css_class("dropping"), Gdk.DragAction.COPY)[1])
-        drop.connect("leave", lambda *_: view.remove_css_class("dropping"))
-        drop.connect("drop", self.on_drop)
+        drop.connect("enter", lambda *_: (content.add_css_class("drop"), Gdk.DragAction.COPY)[1])
+        drop.connect("leave", lambda *_: content.remove_css_class("drop"))
+        drop.connect("drop", lambda _, value, *__: (self.send([f.get_path() for f in value.get_files()]), True)[1])
         self.add_controller(drop)
+        keys = Gtk.EventControllerKey(propagation_phase=Gtk.PropagationPhase.CAPTURE)
+        keys.connect("key-pressed", self.on_key)
+        self.add_controller(keys)
+        self.connect("notify::is-active", lambda *_: (self.add_css_class if self.is_active() else
+                                                      self.remove_css_class)("focused"))
         self.connect("close-request", self.on_close)
-        self.connect("notify::is-active", lambda *_: self.refresh())
-        GLib.timeout_add_seconds(1, self.tick)
-        self.refresh()
+        Adw.StyleManager.get_default().connect("notify::dark", self.on_theme)
+        self.on_theme()
+        self.client = Client(self.on_message)
+        self.timer = GLib.timeout_add(250, self.on_beat)
 
-    # --- Anzeige ---------------------------------------------------------
-    def on_banner(self, *_):
-        if self.risk:
+    def on_theme(self, *_):
+        (self.add_css_class if dark() else self.remove_css_class)("night")
+        for w in (self.backdrop, self.radar, self.settings, self.main, self.other, self.notice):
+            w.queue_draw()
+
+    def title_bar(self):
+        def light(kind, clicked, tip):
+            return button("", clicked, kind, icon=f"window-{kind}-symbolic", tip=tip, valign=Gtk.Align.CENTER,
+                          focus_on_click=False)
+        lights = box(light("close", self.close, "Schließen"), light("minimize", self.minimize, "Minimieren"),
+                     light("maximize", lambda: self.unmaximize() if self.is_maximized() else self.maximize(), "Vergrößern"),
+                     vertical=False, spacing=8, margin_start=16)
+        lights.add_css_class("lights")
+        bar = Gtk.CenterBox(start_widget=lights, center_widget=label("AirDrop", "bar-title"), height_request=44)
+        return Gtk.WindowHandle(child=bar, valign=Gtk.Align.START)
+
+    def request_sheet(self):
+        self.who = Gtk.Box(halign=Gtk.Align.CENTER)
+        self.question = label("", "question", wrap=True, justify=Gtk.Justification.CENTER)
+        self.files = label("", "files", wrap=True, justify=Gtk.Justification.CENTER)
+        self.full = label("Dafür ist nicht genug Platz frei.", "warning", visible=False)
+        self.no = button("Ablehnen", lambda: self.answer(False), "pill", hexpand=True)
+        yes = button("Annehmen", lambda: self.answer(True), "pill", "main", hexpand=True)
+        inner = box(self.who, self.question, self.files, self.full,
+                    box(Glass(self.no, radius=21), Glass(yes, radius=21, tint=BLUE), vertical=False, spacing=10,
+                        homogeneous=True, margin_top=12), spacing=8)
+        inner.add_css_class("sheet")
+        card = Glass(inner, radius=34, veil=.62, margin_start=18, margin_end=18, margin_bottom=18)
+        slide = Gtk.Revealer(child=Adw.Clamp(child=card, maximum_size=420), valign=Gtk.Align.END, vexpand=True,
+                             transition_type=Gtk.RevealerTransitionType.SLIDE_UP, transition_duration=320)
+        slide.set_overflow(Gtk.Overflow.VISIBLE)
+        scrim = box(slide)
+        scrim.add_css_class("scrim")
+        fade = Gtk.Revealer(child=scrim, transition_type=Gtk.RevealerTransitionType.CROSSFADE, transition_duration=220,
+                            can_target=False)
+        self.slide = slide
+        return fade
+
+    # --- Zustand -> Bild ---------------------------------------------------
+    def on_message(self, msg):
+        if "state" in msg:
+            first, self.state = self.state is None, msg["state"]
+            note = self.state["note"]
+            if first:
+                self.note = note["n"] if note else 0
+            elif note and note["n"] > self.note:
+                self.note = note["n"]
+                self.toast(note["text"])
+            self.render()
+        elif msg.get("error"):
+            self.toast(msg["error"])
+            if self.state:
+                self.render()  # z. B. Schalter zurück
+
+    def on_beat(self):
+        """Viermal je Sekunde: Countdowns, auch ohne Nachricht vom Dienst."""
+        self.beat += 1
+        if self.state and self.get_mapped() and (self.state["requests"] or self.beat % 4 == 0 and
+                                                 (self.state["receive"]["until"] or self.done)):
+            self.render()
+        return GLib.SOURCE_CONTINUE
+
+    def glow(self, level):
+        self.backdrop.glow = level
+        self.backdrop.queue_draw()
+
+    def render(self):
+        s, rec, out = self.state, self.state["receive"], self.state["send"]
+        running = s["running"][0] if s["running"] else None
+        keeps = s["keeps_wifi"]
+        ok = not s["problem"]
+        self.quiet = True
+        self.switch.set_active(rec["on"] and not rec["draining"])
+        self.quiet = False
+        self.switch.set_sensitive(ok)
+        self.folder.set_sensitive(not (s["running"] or s["requests"]))
+        self.wifi.get_last_child().set_label("Endet nach der Übertragung" if rec["draining"] else
+                                             "Das WLAN bleibt verbunden" if keeps else "Trennt das WLAN, solange es an ist")
+        home = os.path.expanduser("~")
+        self.where.get_last_child().set_label(rec["folder"].replace(home, "~", 1) if rec["folder"].startswith(home)
+                                              else rec["folder"])
+        self.notice.set_visible(not ok)
+        self.problem.set_label(s["problem"])
+        self.fix.set_label("Details" if s["risk"] else "Befehl kopieren")
+
+        people, title, text = {}, "AirDrop", "Fotos und Dateien direkt vom iPhone"
+        main, other = "Dateien senden …", None
+        if out:
+            title, text, main, other = self.render_send(out, people)
+        elif running:
+            title, text = "Wird empfangen", left_over(running["bytes"], running["size"], running["rate"])
+            people["in"] = (running["sender"], None)
+        elif rec["ready"]:
+            left = max(0, int(rec["until"] - time.time())) if rec["until"] else None
+            title = "Bereit"
+            text = f"Sichtbar als „{os.uname().nodename}“\n" + (
+                f"Endet ohne Aktivität in {left // 60}:{left % 60:02d}" if left is not None else HINT.replace("\n", " "))
+        elif rec["on"] or s["radio"] == "starting":
+            title, text = "Startet …", "Gleich ist dieser Computer sichtbar" if keeps else "Das WLAN wird getrennt"
+        elif s["radio"] == "stopping":
+            title, text = "Wird beendet …", "Einen Moment" if keeps else "Das WLAN verbindet sich wieder"
+        self.headline.set_label(title)
+        self.detail.set_label(text)
+        self.main.get_child().set_label(main)
+        self.main.set_sensitive(ok)
+        blue = ok and main != "Abbrechen"
+        self.main.tint = BLUE if blue else None
+        (self.main.get_child().add_css_class if blue else self.main.get_child().remove_css_class)("main")
+        self.main.queue_draw()
+        self.other.set_visible(bool(other))
+        if other:
+            self.other.get_child().set_label(other)
+
+        self.radar.show(people, rec["ready"] or bool(running) or bool(out and out["phase"] in service.BUSY))
+        if running and "in" in self.radar.avatars:
+            self.ring(self.radar.avatars["in"], running["bytes"], running["size"])
+        if out and out["target"] and (a := self.radar.avatars.get("out")):
+            a.done = out["phase"] == "done"
+            if out["phase"] == "sending":
+                self.ring(a, out["bytes"], out["total"])
+            else:
+                a.progress, a.spin = None, (a.spin or 0) if out["phase"] == "waiting" else None
+            a.queue_draw()
+        self.radar.start()
+        self.render_request(s["requests"][0] if s["requests"] else None)
+        self.render_recent(s["recent"][:12])
+
+    @staticmethod
+    def ring(avatar, done, total):
+        avatar.progress = done / total if total and done else None
+        avatar.spin = None if avatar.progress else avatar.spin or 0
+        avatar.queue_draw()
+
+    def render_send(self, out, people):
+        """Gibt (Titel, Text, großer Knopf, zweiter Knopf) zurück."""
+        n, phase = len(out["files"]), out["phase"]
+        what = (out["names"][0] if n == 1 else f"{n} Dateien") + f" · {human(out['size'])}"
+        if phase != "done":
+            self.done = None
+        if phase in (*SENDING, "done") or phase == "failed" and out["target"]:
+            people["out"] = (out["target"], None)
+        elif phase == "searching":
+            for d in out["devices"]:
+                people[d["id"]] = (d["name"], lambda i=d["id"]: self.client.send("pick", device=i))
+        if phase == "starting":
+            return "Startet …", what, "Abbrechen", None
+        if phase == "searching":
+            if out["devices"]:
+                return "An wen senden?", what, "Abbrechen", None
+            return "Suche Geräte", HINT, "Abbrechen", None
+        if phase == "waiting":
+            return f"Warte auf {out['target']}", f"Dort annehmen: {what}", "Abbrechen", None
+        if phase == "sending":
+            return "Wird gesendet", left_over(out["bytes"], out["total"], out["rate"]), "Abbrechen", None
+        if phase == "done":
+            self.done = self.done or time.monotonic()
+            if time.monotonic() - self.done > 4:
+                self.done = None
+                self.client.send("cancel")
+            return "Gesendet", f"{what}\nan {out['target']}", "Dateien senden …", None
+        return "Hat nicht geklappt", out["reason"], "Erneut suchen", "Schließen"
+
+    def render_request(self, ask):
+        if ask and ask["id"] != self.asked:
+            self.asked = ask["id"]
+            if old := self.who.get_first_child():
+                self.who.remove(old)
+            self.who.append(Avatar(ask["sender"]))
+            n, names = len(ask["items"]), ask["items"]
+            links = all(i.startswith(("http://", "https://")) for i in names)
+            thing = ("einen Link" if links else "eine Datei") if n == 1 else f"{n} {'Links' if links else 'Dateien'}"
+            self.question.set_label(f"möchte {thing} senden")
+            self.files.set_label("\n".join(names[:4]) + (f"\n… und {n - 4} weitere" if n > 4 else "")
+                                 + (f"\n{human(ask['size'])}" if ask["size"] else ""))
+            self.full.set_visible(ask["full"])
+            if not self.is_active():
+                core.notify(f"{ask['sender']} möchte {thing} senden", "\n".join(names[:4]))
+                self.present()
+            self.no.grab_focus()
+        if ask:
+            self.no.set_label(f"Ablehnen ({max(0, int(ask['until'] - time.time()))})")
+        elif not self.state["requests"]:
+            self.asked = None
+        self.sheet.set_reveal_child(bool(ask))
+        self.sheet.set_can_target(bool(ask))
+        self.slide.set_reveal_child(bool(ask))
+
+    def render_recent(self, items):
+        key = [r["n"] for r in items]
+        if key == self.shown:
+            return
+        self.shown = key
+        while child := self.recent.get_first_child():
+            self.recent.remove(child)
+        for r in items:
+            if self.recent.get_first_child():
+                self.recent.append(line())
+            value, web = r["value"], r["value"].startswith(("https://", "http://"))
+            if r["kind"] == "file":
+                kind, _ = Gio.content_type_guess(r["name"], None)
+                icon = Gtk.Image(gicon=Gio.content_type_get_icon(kind), pixel_size=30)
+                what = [button("", lambda v=value: self.reveal(v), "small", icon="folder-symbolic", tip="Im Ordner zeigen"),
+                        button("", lambda v=value: self.open(v), "small", icon="view-reveal-symbolic", tip="Öffnen")]
+            else:
+                icon = Gtk.Image(icon_name="web-browser-symbolic", pixel_size=20, width_request=30)
+                what = [button("", lambda v=value: self.copy(v), "small", icon="edit-copy-symbolic", tip="Kopieren")]
+                if web:  # nie automatisch öffnen
+                    what.append(button("", lambda v=value: Gtk.UriLauncher.new(v).launch(self, None, None), "small",
+                                       icon="view-reveal-symbolic", tip="Öffnen"))
+            when = time.strftime("%H:%M", time.localtime(r["time"]))
+            row = box(icon, texts(r["name"], f"von {r['sender']} · {when}" if r["sender"] else when), *what,
+                      vertical=False, spacing=10)
+            row.add_css_class("row")
+            self.recent.append(row)
+        self.recent_box.set_visible(bool(items))
+
+    def toast(self, text):
+        self.toasts.add_toast(Adw.Toast(title=text, use_markup=False, timeout=5))
+
+    # --- Bedienung -------------------------------------------------------
+    def on_switch(self, *_):
+        if not self.quiet:
+            self.client.send("receive", on=self.switch.get_active(), hold=True)
+
+    def on_main(self):
+        phase = (self.state or {}).get("send") and self.state["send"]["phase"]
+        if phase in service.BUSY:
+            self.client.send("cancel")
+        elif phase == "failed":
+            self.client.send("search")
+        else:
+            self.pick_files()
+
+    def on_fix(self):
+        if self.state["risk"]:
             Gtk.UriLauncher.new("https://github.com/t4t5/owly/issues/123").launch(self, None, None)
         else:
             self.copy(core.INSTALL)
 
-    def refresh(self):
-        ok = core.installed() and not self.risk
-        self.banner.set_revealed(not ok)
-        self.switch.set_sensitive(ok)
-        self.send_btn.set_sensitive(ok)
-        ready = self.receiver is not None and self.hub.state == "on"
-        (self.orb.add_css_class if ready else self.orb.remove_css_class)("on")
-        if ready:
-            left = max(0, IDLE_SECONDS - (time.monotonic() - self.last))
-            text = "Bereit", ("iPhone: AirDrop auf „Jeder für 10 Minuten“ stellen\n"
-                              f"Endet ohne Aktivität in {int(left // 60)}:{int(left % 60):02d}")
-        else:
-            text = {"starting": ("Startet …", "Das WLAN wird getrennt"),
-                    "stopping": ("Wird beendet …", "Das WLAN verbindet sich wieder"),
-                    "on": ("Sendet", "Das WLAN ist solange getrennt"),
-                    }.get(self.hub.state, ("AirDrop", "Fotos und Dateien direkt vom iPhone"))
-        self.title.set_label(text[0])
-        self.sub.set_label(text[1])
+    def on_key(self, _, key, *__):
+        if key == Gdk.KEY_Escape and self.asked is not None:
+            self.answer(False)
+            return True
+        return False
 
-    def toast(self, text):
-        self.toasts.add_toast(Adw.Toast(title=text, use_markup=False, timeout=5))
+    def answer(self, ok):
+        if self.asked is not None:
+            self.client.send("answer", id=self.asked, ok=ok)
 
     def copy(self, text):
         self.get_clipboard().set(text)
         self.toast("Kopiert")
 
-    def tick(self):
-        if self.receiver:
-            if not self.requests and time.monotonic() - self.last > IDLE_SECONDS:
-                self.switch.set_active(False)
-                core.notify("AirDrop beendet", "Längere Zeit nichts empfangen")
-            self.refresh()
-        return GLib.SOURCE_CONTINUE
+    def reveal(self, path):
+        Gtk.FileLauncher.new(Gio.File.new_for_path(path)).open_containing_folder(self, None, None)
 
-    # --- Empfangen -------------------------------------------------------
-    def on_switch(self, *_):
-        if self.switch.get_active():
-            self.hub.acquire("receive", self.start_receiver, self.receive_failed)
-        else:
-            self.stop_receiver()
-            self.hub.release("receive")
-        self.refresh()
+    def open(self, path):
+        Gtk.FileLauncher.new(Gio.File.new_for_path(path)).launch(self, None, None)
 
-    def start_receiver(self):
-        self.last = time.monotonic()
-        os.makedirs(self.folder, exist_ok=True)
-        cell = []
-        self.receiver = core.Receiver(
-            self.folder, ui(lambda ev: self.on_event(ev) if cell[0] is self.receiver else None), self.hub.json)
-        cell.append(self.receiver)
-        self.refresh()
-
-    def stop_receiver(self):
-        rec, self.receiver = self.receiver, None
-        for tid in list(self.requests):
-            self.close_request(tid)
-        if rec:
-            rec.stop()
-
-    def receive_failed(self, reason):
-        self.stop_receiver()
-        self.switch.set_active(False)
-        dlg = Adw.AlertDialog(heading="AirDrop konnte nicht laufen",
-                              body=f"{reason}\n\nMehr dazu im Terminal: airdrop doctor")
-        dlg.add_response("ok", "OK")
-        dlg.present(self)
-
-    def on_event(self, ev):
-        self.last, kind, tid = time.monotonic(), ev["event"], ev.get("id")
-        if kind == "request":
-            self.ask(ev)
-        elif kind == "receiver-down":
-            self.receive_failed(ev["reason"] or "Der Empfänger wurde beendet.")
-        elif kind in ("received", "urls", "failed", "withdrawn"):
-            self.close_request(tid)
-            if kind == "received":
-                for path in map(str, ev.get("paths", [])):
-                    self.add_file(path)
-                core.notify("Empfangen", "\n".join(os.path.basename(str(p)) for p in ev.get("paths", [])))
-            elif kind == "urls":
-                for url in map(str, ev.get("urls", [])):
-                    self.add_url(url)
-            elif kind == "failed":
-                self.toast(f"Übertragung fehlgeschlagen: {ev.get('reason', '')}")
-
-    def ask(self, ev):
-        tid, rec = ev["id"], self.receiver
-        items = [str(i) for i in ev.get("items", [])]
-        names = "\n".join(items[:6]) + (f"\n… und {len(items) - 6} weitere" if len(items) > 6 else "")
-        end = time.monotonic() + min(core.ANSWER_SECONDS, ev.get("timeout", 15) - 1)
-        dlg = Adw.AlertDialog(heading=f"{ev.get('sender', '?')} möchte senden", body=names)
-        dlg.add_response("no", "Ablehnen")
-        dlg.add_response("yes", "Annehmen")
-        dlg.set_response_appearance("yes", Adw.ResponseAppearance.SUGGESTED)
-        dlg.set_close_response("no")
-
-        def answered(_, response):
-            timer = self.requests.pop(tid, (None, None))[1]
-            if timer is None:
-                return  # abgelaufen oder zurückgezogen
-            GLib.source_remove(timer)
-            if not rec.answer(tid, response == "yes"):
-                self.toast("Zu spät, die Anfrage ist abgelaufen")
-            elif response == "yes":
-                self.toast("Wird empfangen …")
-
-        def count():
-            left = int(end - time.monotonic())
-            if left < 0:
-                # Nicht antworten: owly lehnt gleich selbst ab.
-                self.requests[tid] = (dlg, None)
-                self.close_request(tid)
-                self.toast("Anfrage abgelaufen")
-                return GLib.SOURCE_REMOVE
-            dlg.set_response_label("no", f"Ablehnen ({left})")
-            return GLib.SOURCE_CONTINUE
-        dlg.connect("response", answered)
-        self.requests[tid] = (dlg, GLib.timeout_add(500, count))
-        dlg.present(self)
-        if not self.is_active():
-            core.notify(f"{ev.get('sender', '?')} möchte senden", names)
-            self.present()
-
-    def close_request(self, tid):
-        dlg, timer = self.requests.pop(tid, (None, None))
-        if timer:
-            GLib.source_remove(timer)
-        if dlg:
-            dlg.force_close()
-
-    def add_row(self, title, subtitle, icon, *buttons):
-        row = Adw.ActionRow(use_markup=False, title=title, subtitle=subtitle, title_lines=1)
-        row.add_prefix(Gtk.Image(icon_name=icon))
-        for name, tip, fn in buttons:
-            b = Gtk.Button(icon_name=name, tooltip_text=tip, valign=Gtk.Align.CENTER)
-            b.add_css_class("flat")
-            b.connect("clicked", lambda _, fn=fn: fn())
-            row.add_suffix(b)
-        self.recent.add(row)
-        self.recent.set_visible(True)
-
-    def add_file(self, path):
-        launcher = Gtk.FileLauncher.new(Gio.File.new_for_path(path))
-        self.add_row(os.path.basename(path), os.path.dirname(path), "document-save-symbolic",
-                     ("folder-open-symbolic", "Im Ordner zeigen",
-                      lambda: launcher.open_containing_folder(self, None, None)),
-                     ("document-open-symbolic", "Öffnen", lambda: launcher.launch(self, None, None)))
-
-    def add_url(self, url):
-        buttons = [("edit-copy-symbolic", "Kopieren", lambda: self.copy(url))]
-        if url.startswith(("https://", "http://")):  # nie automatisch öffnen
-            buttons.append(("web-browser-symbolic", "Öffnen",
-                            lambda: Gtk.UriLauncher.new(url).launch(self, None, None)))
-        self.add_row(url, "Link", "insert-link-symbolic", *buttons)
-
-    # --- Ordner und Senden -----------------------------------------------
-    def pick_folder(self, *_):
+    def pick_folder(self):
         def done(dialog, res):
             try:
                 path = dialog.select_folder_finish(res).get_path()
             except GLib.Error:
                 return
             if path:
-                self.folder = path
-                self.dir_row.set_subtitle(path)
-                if self.receiver:
-                    self.stop_receiver()
-                    self.start_receiver()
+                self.client.send("folder", path=path)
         Gtk.FileDialog(title="Zielordner").select_folder(self, None, done)
 
-    def pick_files(self, *_):
+    def pick_files(self):
         def done(dialog, res):
             try:
                 self.send([f.get_path() for f in dialog.open_multiple_finish(res)])
@@ -424,52 +474,55 @@ class Window(Adw.ApplicationWindow):
                 pass
         Gtk.FileDialog(title="Dateien senden").open_multiple(self, None, done)
 
-    def on_drop(self, _, value, *__):
-        self.send([f.get_path() for f in value.get_files()])
-        return True
-
     def send(self, paths):
         files = [p for p in paths if p and os.path.isfile(p)]
         if len(files) < len(paths):
             self.toast("Ordner lassen sich nicht senden")
-        if files and core.installed() and not self.risk:
-            SendDialog(self, files).present(self)
+        if files:
+            self.client.send("send", files=files)
 
-    # --- Ende ------------------------------------------------------------
     def on_close(self, *_):
-        if self.hub.state == "off":
-            return False
-        if not self.quitting:
-            # Erst das WLAN zurückgeben, dann beenden.
-            self.quitting = True
-            self.set_visible(False)
-            self.stop_receiver()
-            self.hub.changed = lambda: self.hub.state == "off" and self.get_application().quit()
-            for user in ("send", "receive"):
-                self.hub.release(user)
-        return True
+        # Der Dienst beendet, was nur für dieses Fenster lief, und holt eine
+        # laufende Übertragung vorher noch fertig.
+        GLib.source_remove(self.timer)
+        self.client.close()
+        return False
 
 
 class App(Adw.Application):
-    def __init__(self):
-        super().__init__(application_id=APP_ID)
+    def __init__(self, flags=Gio.ApplicationFlags.HANDLES_COMMAND_LINE):
+        super().__init__(application_id=APP_ID, flags=flags)
         self.window = None
+
+    def do_startup(self):
+        Adw.Application.do_startup(self)
+        css = Gtk.CssProvider()
+        css.load_from_path(str(Path(__file__).with_name("style.css")))
+        Gtk.StyleContext.add_provider_for_display(Gdk.Display.get_default(), css,
+                                                  Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION)
+        for sig in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
+            GLib.unix_signal_add(GLib.PRIORITY_DEFAULT, sig, self.on_signal)
 
     def do_activate(self):
         if not self.window:
-            css = Gtk.CssProvider()
-            css.load_from_string(CSS)
-            Gtk.StyleContext.add_provider_for_display(Gdk.Display.get_default(), css,
-                                                      Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION)
             self.window = Window(self)
-            for sig in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
-                GLib.unix_signal_add(GLib.PRIORITY_DEFAULT, sig, self.on_signal)
+            self.window.connect("close-request", lambda *_: setattr(self, "window", None))
         self.window.present()
 
+    def do_command_line(self, line):
+        args = line.get_arguments()[1:]
+        self.activate()
+        if "--send" in args:
+            self.window.pick_files()
+        elif args:
+            self.window.send(args)
+        return 0
+
     def on_signal(self):
-        self.window.close()
+        if self.window:
+            self.window.close()
         return GLib.SOURCE_CONTINUE
 
 
-def run():
-    return App().run([])
+def run(files=(), pick=False):
+    return App().run(["airdrop", *(["--send"] if pick else [os.path.abspath(f) for f in files])])

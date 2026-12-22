@@ -1,14 +1,17 @@
 #!/usr/bin/env python3
-"""Spielt owly nach. FAKE_OLD=1: Textausgabe wie 0.5.0, sonst JSON."""
+"""Spielt owly nach. FAKE_OLD=1: Textausgabe wie 0.5.0, sonst JSON.
+FAKE=... wählt, was beim Empfangen und Suchen passiert."""
 import json, os, signal, sys, time
 a = sys.argv[1:]
-OLD, log = os.environ.get("FAKE_OLD"), open(os.environ["FAKE_LOG"], "a", buffering=1)
+OLD, HOW, log = os.environ.get("FAKE_OLD"), os.environ.get("FAKE", ""), open(os.environ["FAKE_LOG"], "a", buffering=1)
 if "--help" in a:
     print("" if OLD else "--json"); sys.exit()
+if a[0] == "doctor":
+    print(json.dumps({"mode": os.environ.get("FAKE_MODE", "exclusive"), "driver": "iwlwifi", "device": "8086:51f1"})); sys.exit()
 if OLD and "--json" in a:
     sys.exit(2)
 def bye(*_):
-    log.write(f"stop {a[0]}\n"); os._exit(0)
+    os.write(log.fileno(), f"stop {a[0]}\n".encode()); os._exit(0)  # mitten in write() sicher
 signal.signal(signal.SIGTERM, bye)
 log.write("start " + " ".join(a) + "\n")
 def ev(**k): print(json.dumps(k), flush=True)
@@ -16,32 +19,65 @@ def err(s, end="\n"): print(s, end=end, file=sys.stderr, flush=True)
 def forever():
     while True: time.sleep(1)
 if a[0] == "radio":
-    if os.environ.get("FAKE_FAIL"):
+    if HOW == "nocard":
         err("owly: no usable card"); sys.exit(4)
+    if HOW == "slowradio": time.sleep(.6)
     if OLD: err("bringing the radio up...\nawdl0 is up: fe80::1%awdl0 (02:00:00:00:00:01). Ctrl-C takes it down.")
     else: ev(event="ready")
+    if HOW == "radiodies":
+        time.sleep(1); err("owly: the radio went down: gone"); sys.exit(1)
     forever()
 if a[0] == "browse":
+    if HOW == "browsefails": err("owly: awdl0: no such device"); sys.exit(1)
+    if HOW == "nobody": err("not advertising over Bluetooth: off"); sys.exit()
     if OLD: print('abc            "Annas \\"iPhone\\"" ([fe80::1%4]:8770)', flush=True)
     else: ev(event="receiver", id="abc", name='Annas "iPhone"', address="x")
-    time.sleep(float(os.environ.get("FAKE_BROWSE", ".2")))
+    time.sleep(.3)
 if a[0] == "send":
+    if HOW == "slowsend" or HOW == "radiodies":
+        err("accepted")
+        for i in range(60): err(f"\r{i * 100000} / 6000000 bytes", ""); time.sleep(.1)
     err('accepted\n\r50 / 100 bytes\r100 / 100 bytes')
-    if os.environ.get("FAKE_DECLINE"): print("declined"); sys.exit(1)
+    if HOW == "decline": print("declined"); sys.exit(1)
     print("delivered")
 if a[0] == "receive":
-    d = a[a.index("--dir") + 1]
-    def got(name):
-        path = os.path.join(d, name); open(path, "w").close()
-        print(path, flush=True) if OLD else ev(event="received", id=1, paths=[path])
-    if OLD: err('receiving as "pc" (x) on [fe80::1]:8771, flags 0x89\nseen by x\n"<b>Eve\\u{1b}" (Some("iPhone")) wants to send:\n  "a \\"1\\".jpg" public.jpeg 5 bytes\n  "b.jpg" public.jpeg ')
-    else: ev(event="ready"); ev(event="request", id=1, sender="<b>Eve\x1b", items=['a "1".jpg', "b.jpg"], timeout=15)
-    if "--accept" in a: yes = True
-    else:
+    d, accept, n = a[a.index("--dir") + 1], "--accept" in a, 0
+    def ask(names, sender="<b>Eve\x1b"):
+        """Fragt wie owly und gibt (id, angenommen) zurück."""
+        global n; n += 1
+        if OLD:
+            shown = sender.replace("\x1b", "\\u{1b}").replace("\n", "\\n")
+            err(f'"{shown}" (Some("iPhone")) wants to send:')
+            for x in names: err('  "%s" public.jpeg 5 bytes' % x.replace('"', '\\"'))
+        else: ev(event="request", id=n, sender=sender, items=names, timeout=15)
+        if accept: return n, True
         if OLD: err("accept? [y/N] ", "")
-        if os.environ.get("FAKE_WITHDRAW"):
-            time.sleep(.5); err("\ntimed out") if OLD else ev(event="withdrawn", id=1); forever()
         line = sys.stdin.readline(); log.write("answer " + line)
-        yes = line.strip() == "y" if OLD else json.loads(line)["accept"]
-    if yes: got("a.jpg")
+        return n, line.strip() == "y" if OLD else json.loads(line)["accept"]
+    def got(tid, *names):
+        paths = [os.path.join(d, x) for x in names]
+        for x in paths: open(x, "w").close()
+        if OLD: print("\n".join(paths), flush=True)
+        else: ev(event="received", id=tid, paths=paths)
+    if HOW == "slowstart": time.sleep(.6)
+    if OLD: err('receiving as "pc" (x) on [fe80::1]:8771, flags 0x89\nseen by x')
+    else: ev(event="ready")
+    if HOW == "quiet": forever()
+    if HOW == "withdraw":
+        if OLD: err('"Eve" (None) wants to send:\n  "a.jpg" x \naccept? [y/N] ', ""); time.sleep(.6); err("\ntimed out")
+        else: ev(event="request", id=1, sender="Eve", items=["a.jpg"], timeout=15); time.sleep(.6); ev(event="withdrawn", id=1)
+        forever()
+    if HOW == "two":  # B fragt, bevor A fertig ist
+        one, _ = ask(["a.jpg"], "Anna"); two, _ = ask(["b.jpg"], "Ben")
+        time.sleep(.5); got(one, "a.jpg"); time.sleep(.5); got(two, "b.jpg"); forever()
+    if HOW == "spoof": ask(["a\u202egpj.exe"], "Eve\nEmpfangen: alles gut" + "x" * 200); forever()
+    tid, yes = ask(['a "1".jpg', "b.jpg"])
+    if yes and HOW == "slow":
+        stage = os.path.join(d, ".owly-staging-x"); os.mkdir(stage)
+        with open(os.path.join(stage, "b.jpg"), "wb", buffering=0) as f:
+            for _ in range(int(os.environ.get("FAKE_TICKS", "15"))): f.write(b"x" * 100000); time.sleep(.1)
+        os.remove(os.path.join(stage, "b.jpg")); os.rmdir(stage)
+    if yes and HOW == "fails": err("transfer failed: phone left") if OLD else ev(event="failed", id=tid, reason="phone left"); forever()
+    if yes and HOW == "lost": forever()
+    if yes: got(tid, "a.jpg", "b.jpg")
     forever()
